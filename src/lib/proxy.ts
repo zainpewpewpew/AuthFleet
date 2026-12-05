@@ -12,6 +12,7 @@
  * juga diterima dan di-normalisasi ke `socks5://user:pass@host:port`.
  */
 import type { Agent } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
@@ -51,6 +52,48 @@ export function buildProxyAgent(url: string | null | undefined): Agent | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Apakah URL proxy memuat token sticky-session `-sid-<x>` di username?
+ * Dipakai untuk tahu apakah sid bisa dirotasi (mobile residential) atau
+ * proxy statis biasa (tidak ada yang bisa dirotasi).
+ */
+export function hasStickySid(url: string | null | undefined): boolean {
+  const normalized = normalizeProxyInput(url);
+  if (!normalized) return false;
+  try {
+    return /-sid-[^-]+/i.test(decodeURIComponent(new URL(normalized).username));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rotasi token `-sid-<x>` di username ke nilai acak baru, supaya panggilan
+ * berikut keluar lewat exit IP mobile yang berbeda (fresh sticky session).
+ * Dipakai saat retry: sticky session yang baru saja menolak koneksi
+ * ("Socks5 proxy rejected connection") sedang di jendela rebind — mengulang
+ * sid yang sama kehabisan semua attempt, sid baru biasanya langsung dapat IP
+ * hidup. URL tanpa token `-sid-` dikembalikan apa adanya (tidak ada yang bisa
+ * dirotasi). Input tak dikenal → null.
+ */
+export function rotateSid(url: string | null | undefined): string | null {
+  const normalized = normalizeProxyInput(url);
+  if (!normalized) return null;
+  try {
+    const u = new URL(normalized);
+    const raw = decodeURIComponent(u.username);
+    if (!/-sid-[^-]+/i.test(raw)) return normalized; // tidak ada sticky sid
+    const sid = randomBytes(6).toString('base64url').replace(/[-_]/g, '').slice(0, 10);
+    const next = /-sid-[^-]+-/i.test(raw)
+      ? raw.replace(/-sid-[^-]+-/i, `-sid-${sid}-`)
+      : raw.replace(/-sid-[^-]+$/i, `-sid-${sid}`);
+    u.username = encodeURIComponent(next);
+    return u.toString();
+  } catch {
+    return normalized;
   }
 }
 

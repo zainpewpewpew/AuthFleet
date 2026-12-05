@@ -3,7 +3,7 @@ import { cookies } from 'next/headers';
 import { SESSION_COOKIE, verifySessionToken } from '@/lib/session';
 import { db, getFolder, getFolderProxyEnc } from '@/lib/store';
 import { unseal, seal } from '@/lib/crypto';
-import { buildProxyAgent, maskProxyUrl } from '@/lib/proxy';
+import { buildProxyAgent, maskProxyUrl, rotateSid, hasStickySid } from '@/lib/proxy';
 import { applyAutoProxyForGmail, applyAutoProxyForFolderDefault, applyAutoProxyAllGaps } from '@/lib/autoProxy';
 import { absoluteUrl } from '@/lib/url';
 import { google } from 'googleapis';
@@ -92,12 +92,25 @@ function isTransportError(err: unknown): boolean {
   return /socks|tunneling socket|socket hang up|network error|fetch failed|epipe|proxy connect|rejected connection/i.test(msg);
 }
 
+function setClientProxyAgent(
+  client: InstanceType<typeof google.auth.OAuth2>,
+  agent: ReturnType<typeof buildProxyAgent>,
+): void {
+  const transporter = (client as unknown as { transporter: { defaults: { agent?: unknown; timeout?: number } } }).transporter;
+  if (transporter?.defaults) {
+    transporter.defaults.agent = agent ?? undefined;
+    transporter.defaults.timeout = TOKEN_EXCHANGE_TIMEOUT_MS;
+  }
+}
+
 async function getTokenWithRetry(
   client: InstanceType<typeof google.auth.OAuth2>,
   code: string,
   logTag: string,
+  proxyUrl: string | null,
 ): Promise<{ tokens: TokenPayload; attempts: number }> {
   let lastErr: unknown = null;
+  const canRotate = hasStickySid(proxyUrl);
   for (let attempt = 1; attempt <= TOKEN_EXCHANGE_MAX_ATTEMPTS; attempt++) {
     try {
       const getTokenPromise = client.getToken(code);
@@ -119,6 +132,18 @@ async function getTokenWithRetry(
       }
       if (!transport) throw err;
       if (attempt < TOKEN_EXCHANGE_MAX_ATTEMPTS) {
+        // Transport error = SOCKS5 connect ditolak SEBELUM code dikirim ke
+        // Google (code belum consumed, aman retry). Sticky mobile session yang
+        // baru menolak sedang di jendela rebind; rotasi sid supaya attempt
+        // berikut naik exit IP mobile baru yang hidup, bukan hajar sid mati.
+        if (canRotate) {
+          const rotated = rotateSid(proxyUrl);
+          const rotatedAgent = buildProxyAgent(rotated);
+          if (rotatedAgent) {
+            setClientProxyAgent(client, rotatedAgent);
+            console.warn(`[oauth/callback] ${logTag} rotate sid untuk attempt=${attempt + 1}`);
+          }
+        }
         await new Promise((r) => setTimeout(r, TOKEN_EXCHANGE_BACKOFF_MS));
       }
     }
@@ -171,19 +196,13 @@ export async function GET(req: NextRequest) {
     catch { console.warn(`[oauth/callback] folder proxy decrypt failed folder=${folderId}`); }
   }
   const folderProxyAgent = buildProxyAgent(folderProxyUrl);
-  if (folderProxyAgent) {
-    const transporter = (client as unknown as { transporter: { defaults: { agent?: unknown; timeout?: number } } }).transporter;
-    if (transporter?.defaults) {
-      transporter.defaults.agent = folderProxyAgent;
-      transporter.defaults.timeout = TOKEN_EXCHANGE_TIMEOUT_MS;
-    }
-  }
+  if (folderProxyAgent) setClientProxyAgent(client, folderProxyAgent);
   const proxyTag = folderProxyUrl ? maskProxyUrl(folderProxyUrl) : 'direct';
   console.warn(`[oauth/callback] folder=${folderId} proxy=${proxyTag} begin getToken`);
 
   try {
     const { tokens, attempts } = await getTokenWithRetry(
-      client, code, `folder=${folderId} proxy=${proxyTag}`,
+      client, code, `folder=${folderId} proxy=${proxyTag}`, folderProxyUrl,
     );
     if (attempts > 1) console.warn(`[oauth/callback] success after ${attempts} attempts folder=${folderId}`);
     // Scope start/route meminta 'openid email' sehingga Google selalu
