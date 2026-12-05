@@ -30,7 +30,9 @@ export function normalizeProxyInput(raw: string | null | undefined): string | nu
   const m = trimmed.match(/^([a-z0-9][a-z0-9.-]*[a-z0-9]):(\d{1,5}):([^:\s]+):([^:\s]+)$/i);
   if (!m) return null;
   const [, host, port, user, pass] = m;
-  return `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+  // socks5h (bukan socks5): DNS di-resolve di sisi proxy/exit mobile, bukan
+  // lokal di VPS. Lihat buildProxyAgent untuk alasannya.
+  return `socks5h://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
 }
 
 export function isSupportedProxyUrl(url: string): boolean {
@@ -44,7 +46,16 @@ export function buildProxyAgent(url: string | null | undefined): Agent | null {
   if (!normalized) return null;
   try {
     if (/^socks[45]?h?:\/\//i.test(normalized)) {
-      return new SocksProxyAgent(normalized) as unknown as Agent;
+      // Paksa DNS resolve di sisi proxy (socks5h / socks4a), bukan lokal di
+      // VPS. Dengan socks5 (DNS lokal), VPS datacenter resolve host Google via
+      // GeoDNS ke IP yang TIDAK bisa dijangkau exit mobile Telkomsel → proxy
+      // balas "Socks5 proxy rejected connection - Failure" khusus untuk Google
+      // (ipinfo anycast tetap lolos, menyamarkan gejalanya). socks5h membuat
+      // exit mobile yang memilih IP Google yang reachable.
+      const remoteDns = normalized
+        .replace(/^socks5:\/\//i, 'socks5h://')
+        .replace(/^socks4:\/\//i, 'socks4a://');
+      return new SocksProxyAgent(remoteDns) as unknown as Agent;
     }
     if (/^https?:\/\//i.test(normalized)) {
       return new HttpsProxyAgent(normalized) as unknown as Agent;
