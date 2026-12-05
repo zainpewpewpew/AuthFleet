@@ -9,7 +9,7 @@
 import { db, gmailLifecycle, effectiveProxyEnc } from './store';
 import { verifyApiKey } from './apikey';
 import { unseal } from './crypto';
-import { buildProxyAgent } from './proxy';
+import { buildProxyAgent, rotateSid, hasStickySid, isProxyTransportError } from './proxy';
 import { google } from 'googleapis';
 import type { GaxiosOptions } from 'gaxios';
 
@@ -178,17 +178,8 @@ export async function fetchLatestOtpFromGmail(
   // juga ikut keluar lewat IP mobile. Tanpa proxy, request keluar dari IP
   // VPS datacenter dan memicu Google protection sign-out semua sesi user.
   const proxyEnc = effectiveProxyEnc(folderId, canonical);
-  const proxyUrl = proxyEnc ? unseal(proxyEnc) : null;
-  const proxyAgent = buildProxyAgent(proxyUrl);
-  if (proxyAgent) {
-    const transporter = (oauth as unknown as { transporter: { defaults: { agent?: unknown } } }).transporter;
-    if (transporter?.defaults) transporter.defaults.agent = proxyAgent;
-  }
-  const callOpts: GaxiosOptions | undefined = proxyAgent
-    ? ({ agent: proxyAgent } as unknown as GaxiosOptions)
-    : undefined;
-
-  const gmail = google.gmail({ version: 'v1', auth: oauth });
+  const baseProxyUrl = proxyEnc ? unseal(proxyEnc) : null;
+  const canRotate = hasStickySid(baseProxyUrl);
 
   const since = Math.max(1, Math.floor((sinceTs || Date.now() - 10 * 60_000) / 1000));
   const q = [`after:${since}`];
@@ -212,50 +203,93 @@ export async function fetchLatestOtpFromGmail(
     }
     throw new ExpiredGmailError(canonical);
   };
-  let list;
-  try {
-    list = await gmail.users.messages.list({ userId: 'me', q: q.join(' '), maxResults: 10 }, callOpts);
-  } catch (err) {
-    if (isInvalidGrant(err)) markDead();
-    throw err;
-  }
-  const items = list.data.messages || [];
-  for (const item of items) {
-    if (!item.id) continue;
-    let msg;
+
+  // Satu scan inbox lewat agent proxy yang sedang aktif. invalid_grant diubah
+  // jadi ExpiredGmailError (markDead) supaya route balas 410; error lain
+  // dilempar apa adanya agar outer loop bisa memutuskan rotasi vs throw.
+  const scanOnce = async (
+    gmail: ReturnType<typeof google.gmail>,
+    callOpts: GaxiosOptions | undefined,
+  ): Promise<GmailHit | null> => {
+    let list;
     try {
-      msg = await gmail.users.messages.get({ userId: 'me', id: item.id, format: 'metadata',
-        metadataHeaders: ['Subject', 'From', 'Date'] }, callOpts);
+      list = await gmail.users.messages.list({ userId: 'me', q: q.join(' '), maxResults: 10 }, callOpts);
     } catch (err) {
-      // Mid-iterasi messages.get juga bisa kena invalid_grant (refresh token
-      // mati di antara dua call). Perlakuan sama supaya Agent dapat 410 cepat.
       if (isInvalidGrant(err)) markDead();
       throw err;
     }
-    const headers = Object.fromEntries((msg.data.payload?.headers || []).map(h => [String(h.name), String(h.value)]));
-    const subject = headers['Subject'] || '';
-    const from = headers['From'] || '';
-    const snippet = msg.data.snippet || '';
-    let code = extractCode(subject + ' ' + snippet, digits);
-    // Snippet (±100 char) sering habis sebelum sampai ke digit kode kalau
-    // email IG punya preamble HTML panjang (logo alt-text, tracking pixel,
-    // greeting formal). Fallback fetch format=full dan parse body plaintext.
-    if (!code) {
+    const items = list.data.messages || [];
+    for (const item of items) {
+      if (!item.id) continue;
+      let msg;
       try {
-        const full = await gmail.users.messages.get({ userId: 'me', id: item.id, format: 'full' }, callOpts);
-        const body = flattenBody(full.data.payload);
-        if (body) code = extractCode(subject + ' ' + body, digits);
+        msg = await gmail.users.messages.get({ userId: 'me', id: item.id, format: 'metadata',
+          metadataHeaders: ['Subject', 'From', 'Date'] }, callOpts);
       } catch (err) {
+        // Mid-iterasi messages.get juga bisa kena invalid_grant (refresh token
+        // mati di antara dua call). Perlakuan sama supaya Agent dapat 410 cepat.
         if (isInvalidGrant(err)) markDead();
-        // body fetch gagal bukan fatal — lanjut ke message berikut
+        throw err;
+      }
+      const headers = Object.fromEntries((msg.data.payload?.headers || []).map(h => [String(h.name), String(h.value)]));
+      const subject = headers['Subject'] || '';
+      const from = headers['From'] || '';
+      const snippet = msg.data.snippet || '';
+      let code = extractCode(subject + ' ' + snippet, digits);
+      // Snippet (±100 char) sering habis sebelum sampai ke digit kode kalau
+      // email IG punya preamble HTML panjang (logo alt-text, tracking pixel,
+      // greeting formal). Fallback fetch format=full dan parse body plaintext.
+      if (!code) {
+        try {
+          const full = await gmail.users.messages.get({ userId: 'me', id: item.id, format: 'full' }, callOpts);
+          const body = flattenBody(full.data.payload);
+          if (body) code = extractCode(subject + ' ' + body, digits);
+        } catch (err) {
+          if (isInvalidGrant(err)) markDead();
+          // body fetch gagal bukan fatal — lanjut ke message berikut
+        }
+      }
+      if (code) {
+        const receivedAt = msg.data.internalDate ? Number(msg.data.internalDate) : Date.now();
+        return { code, from, subject, receivedAt };
       }
     }
-    if (code) {
-      const receivedAt = msg.data.internalDate ? Number(msg.data.internalDate) : Date.now();
-      return { code, from, subject, receivedAt };
+    return null;
+  };
+
+  // Sticky mobile proxy (lihat oauth/callback) kadang menolak/putus sesaat saat
+  // sesi rebind. Tiap transport-error → rotasi token -sid- ke exit IP mobile
+  // baru lalu coba lagi, alih-alih melempar 500 yang mematikan wait-loop route.
+  // invalid_grant & "OTP belum ada" (null) tidak dirotasi. Agent dipasang di
+  // dua titik: transporter OAuth2 (auto-refresh access_token) + per-call opts
+  // Gmail API. Tanpa proxy / tanpa token sid → satu attempt saja (perilaku lama).
+  const MAX_PROXY_ATTEMPTS = canRotate ? 3 : 1;
+  const PROXY_RETRY_BACKOFF_MS = 800;
+  let attemptUrl = baseProxyUrl;
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= MAX_PROXY_ATTEMPTS; attempt++) {
+    const agent = buildProxyAgent(attemptUrl);
+    if (agent) {
+      const transporter = (oauth as unknown as { transporter: { defaults: { agent?: unknown } } }).transporter;
+      if (transporter?.defaults) transporter.defaults.agent = agent;
+    }
+    const callOpts: GaxiosOptions | undefined = agent
+      ? ({ agent } as unknown as GaxiosOptions)
+      : undefined;
+    const gmail = google.gmail({ version: 'v1', auth: oauth });
+    try {
+      return await scanOnce(gmail, callOpts);
+    } catch (err) {
+      lastErr = err;
+      if (canRotate && isProxyTransportError(err) && attempt < MAX_PROXY_ATTEMPTS) {
+        attemptUrl = rotateSid(baseProxyUrl);
+        await new Promise((r) => setTimeout(r, PROXY_RETRY_BACKOFF_MS));
+        continue;
+      }
+      throw err;
     }
   }
-  return null;
+  throw lastErr;
 }
 
 // Rakit plaintext dari semua MIME part. Prefer text/plain, fallback strip HTML.

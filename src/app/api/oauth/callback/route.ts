@@ -3,7 +3,7 @@ import { cookies } from 'next/headers';
 import { SESSION_COOKIE, verifySessionToken } from '@/lib/session';
 import { db, getFolder, getFolderProxyEnc } from '@/lib/store';
 import { unseal, seal } from '@/lib/crypto';
-import { buildProxyAgent, maskProxyUrl, rotateSid, hasStickySid } from '@/lib/proxy';
+import { buildProxyAgent, maskProxyUrl, rotateSid, hasStickySid, isProxyTransportError } from '@/lib/proxy';
 import { applyAutoProxyForGmail, applyAutoProxyForFolderDefault, applyAutoProxyAllGaps } from '@/lib/autoProxy';
 import { absoluteUrl } from '@/lib/url';
 import { google } from 'googleapis';
@@ -76,22 +76,6 @@ type TokenPayload = {
   expiry_date?: number | null;
 };
 
-/**
- * Pola error yang jelas-jelas di layer transport (sebelum Google terima
- * request). Hanya kasus ini yang di-retry. Error dari Google (400/401
- * invalid_grant dll) memiliki `response.status` dan tidak match.
- */
-function isTransportError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const anyErr = err as { code?: string; message?: string; response?: { status?: number } };
-  if (anyErr.response && typeof anyErr.response.status === 'number') return false;
-  const msg = String(anyErr.message || '').toLowerCase();
-  if (anyErr.code === 'ECONNRESET' || anyErr.code === 'ECONNREFUSED' ||
-      anyErr.code === 'ETIMEDOUT' || anyErr.code === 'ENOTFOUND' ||
-      anyErr.code === 'EPIPE' || anyErr.code === 'ERR_SOCKET_CLOSED') return true;
-  return /socks|tunneling socket|socket hang up|network error|fetch failed|epipe|proxy connect|rejected connection/i.test(msg);
-}
-
 function setClientProxyAgent(
   client: InstanceType<typeof google.auth.OAuth2>,
   agent: ReturnType<typeof buildProxyAgent>,
@@ -123,7 +107,7 @@ async function getTokenWithRetry(
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout = msg.includes('OAUTH_CALLBACK_TIMEOUT');
-      const transport = isTransportError(err);
+      const transport = isProxyTransportError(err);
       console.warn(`[oauth/callback] ${logTag} attempt=${attempt}/${TOKEN_EXCHANGE_MAX_ATTEMPTS} timeout=${isTimeout} transport=${transport} err=${msg.slice(0, 160)}`);
       // Timeout: request kemungkinan besar SAMPAI Google, response lambat balas.
       // Retry hanya akan dapat invalid_grant. Surface error khusus.

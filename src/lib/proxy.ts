@@ -56,6 +56,24 @@ export function buildProxyAgent(url: string | null | undefined): Agent | null {
 }
 
 /**
+ * Apakah error terjadi di layer transport proxy (SEBELUM request sampai ke
+ * server tujuan)? Hanya kasus ini yang aman di-retry + layak rotasi sid:
+ * sticky mobile session menolak/putus koneksi, bukan server tujuan membalas.
+ * Error dengan `response.status` (HTTP reply dari tujuan, mis. 400
+ * invalid_grant) sengaja dikecualikan — itu bukan masalah proxy.
+ */
+export function isProxyTransportError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { code?: string; message?: string; response?: { status?: number } };
+  if (anyErr.response && typeof anyErr.response.status === 'number') return false;
+  const code = anyErr.code;
+  if (code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT' ||
+      code === 'ENOTFOUND' || code === 'EPIPE' || code === 'ERR_SOCKET_CLOSED') return true;
+  const msg = String(anyErr.message || '').toLowerCase();
+  return /socks|tunneling socket|socket hang up|network error|fetch failed|epipe|proxy connect|rejected connection/i.test(msg);
+}
+
+/**
  * Apakah URL proxy memuat token sticky-session `-sid-<x>` di username?
  * Dipakai untuk tahu apakah sid bisa dirotasi (mobile residential) atau
  * proxy statis biasa (tidak ada yang bisa dirotasi).
